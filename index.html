@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>JS-Craft: Infinite Combat</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: 'Segoe UI', sans-serif; background: #000; }
+        canvas { display: block; }
+        
+        #crosshair {
+            position: fixed; top: 50%; left: 50%; width: 24px; height: 24px;
+            transform: translate(-50%, -50%); pointer-events: none; z-index: 10;
+        }
+        #crosshair::before, #crosshair::after {
+            content: ''; position: absolute; background: white; opacity: 0.8;
+        }
+        #crosshair::before { top: 11px; left: 0; width: 24px; height: 2px; }
+        #crosshair::after { top: 0; left: 11px; width: 2px; height: 24px; }
+
+        #hud {
+            position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+            display: flex; flex-direction: column; align-items: center; gap: 10px; z-index: 10;
+        }
+        #hotbar { 
+            display: flex; gap: 5px; background: rgba(0,0,0,0.8); 
+            padding: 8px; border: 2px solid #555; border-radius: 4px;
+        }
+        .slot {
+            width: 45px; height: 45px; border: 2px solid #444; color: #aaa;
+            display: flex; align-items: center; justify-content: center; 
+            font-size: 14px; background: #222; font-weight: bold;
+        }
+        .slot.active { border-color: #fff; color: #fff; background: #444; transform: translateY(-5px); }
+        
+        #enemy-hud {
+            position: fixed; top: 30px; left: 50%; transform: translateX(-50%);
+            width: 400px; text-align: center; display: none; z-index: 10;
+        }
+        #enemy-name { color: #ff4444; font-weight: bold; text-shadow: 2px 2px #000; margin-bottom: 5px; }
+        #health-wrap { width: 100%; height: 12px; background: #300; border: 2px solid #fff; overflow: hidden; }
+        #health-bar { width: 100%; height: 100%; background: #f00; transition: width 0.3s ease-out; }
+        
+        #msg { 
+            position: fixed; top: 100px; left: 50%; transform: translateX(-50%); 
+            color: white; font-weight: bold; text-shadow: 2px 2px #000; font-size: 1.2rem;
+            pointer-events: none;
+        }
+
+        #instructions {
+            position: fixed; top: 20px; left: 20px; color: #ccc; font-size: 12px;
+            background: rgba(0,0,0,0.5); padding: 10px; border-radius: 4px; pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="crosshair"></div>
+    
+    <div id="instructions">
+        WASD: Move | Space: Jump<br>
+        L-Click: Break/Attack | R-Click: Place<br>
+        1-6: Select Block | ESC: Unlock Mouse
+    </div>
+
+    <div id="enemy-hud">
+        <div id="enemy-name">THE STALKER</div>
+        <div id="health-wrap"><div id="health-bar"></div></div>
+    </div>
+    
+    <div id="msg">PROCEED WITH CAUTION</div>
+
+    <div id="hud">
+        <div id="hotbar">
+            <div class="slot active" data-type="1">1</div>
+            <div class="slot" data-type="2">2</div>
+            <div class="slot" data-type="3">3</div>
+            <div class="slot" data-type="4">4</div>
+            <div class="slot" data-type="5">5</div>
+            <div class="slot" data-type="6">6</div>
+        </div>
+    </div>
+
+    <script>
+        // --- CONSTANTS & CONFIG ---
+        const CHUNK_SIZE = 16;
+        const RENDER_DIST = 3; 
+        const BLOCK_SIZE = 1;
+        
+        const BLOCK_TYPES = {
+            1: { name: 'Grass', color: 0x5a822d },
+            2: { name: 'Dirt', color: 0x6b4c35 },
+            3: { name: 'Stone', color: 0x777777 },
+            4: { name: 'Wood', color: 0x4d3319 },
+            5: { name: 'Leaves', color: 0x2d5a27 },
+            6: { name: 'Sand', color: 0xdfc48c }
+        };
+
+        let selectedType = 1;
+        let blocks = []; // Current interactive blocks
+        let chunks = {}; // Map of string keys "x,z" to Group objects
+        const keys = {};
+        
+        // --- THREE.JS CORE ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x87CEEB);
+        scene.fog = new THREE.FogExp2(0x87CEEB, 0.02);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: false });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio > 1 ? 1.5 : 1);
+        document.body.appendChild(renderer.domElement);
+
+        const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+        sun.position.set(50, 100, 50);
+        scene.add(sun);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.4));
+
+        const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+        const velocity = new THREE.Vector3();
+        let canJump = false;
+
+        // --- VILLAIN SETUP ---
+        let enemyHealth = 100;
+        let villainActive = true;
+        const villain = new THREE.Group();
+        
+        const vBody = new THREE.Mesh(
+            new THREE.BoxGeometry(0.8, 1.8, 0.8), 
+            new THREE.MeshStandardMaterial({color: 0xff0000, emissive: 0x330000})
+        );
+        const vEye = new THREE.Mesh(
+            new THREE.BoxGeometry(0.9, 0.2, 0.2), 
+            new THREE.MeshBasicMaterial({color: 0xffffff})
+        );
+        vEye.position.set(0, 0.6, 0.4);
+        villain.add(vBody, vEye);
+        villain.position.set(20, 10, 20);
+        scene.add(villain);
+
+        // --- WORLD GENERATION ---
+        function getNoiseHeight(x, z) {
+            // Simple deterministic noise based on coordinates
+            const nx = x * 0.05;
+            const nz = z * 0.05;
+            return Math.floor(Math.sin(nx) * 4 + Math.cos(nz) * 4 + Math.sin(nx * 2) * 1);
+        }
+
+        function createChunk(cx, cz) {
+            const key = `${cx},${cz}`;
+            if (chunks[key]) return;
+            
+            const chunkGroup = new THREE.Group();
+            for (let x = 0; x < CHUNK_SIZE; x++) {
+                for (let z = 0; z < CHUNK_SIZE; z++) {
+                    const wx = cx * CHUNK_SIZE + x;
+                    const wz = cz * CHUNK_SIZE + z;
+                    const h = getNoiseHeight(wx, wz);
+
+                    // Surface block
+                    addBlock(chunkGroup, wx, h, wz, h < -1 ? 6 : 1);
+                    // Fill underneath
+                    addBlock(chunkGroup, wx, h-1, wz, 2);
+                    
+                    // Procedural Trees
+                    if (h > 2 && Math.random() > 0.985) {
+                        spawnTree(chunkGroup, wx, h + 1, wz);
+                    }
+                }
+            }
+            scene.add(chunkGroup);
+            chunks[key] = chunkGroup;
+        }
+
+        function addBlock(group, x, y, z, type) {
+            const mat = new THREE.MeshLambertMaterial({color: BLOCK_TYPES[type].color});
+            const m = new THREE.Mesh(boxGeo, mat);
+            m.position.set(x, y, z);
+            group.add(m);
+            blocks.push(m);
+        }
+
+        function spawnTree(group, x, y, z) {
+            const h = 4 + Math.floor(Math.random() * 2);
+            for(let i=0; i < h; i++) addBlock(group, x, y + i, z, 4);
+            for(let ix=-1; ix<=1; ix++) {
+                for(let iz=-1; iz<=1; iz++) {
+                    for(let iy=0; iy<2; iy++) {
+                        addBlock(group, x + ix, y + h + iy, z + iz, 5);
+                    }
+                }
+            }
+        }
+
+        function updateChunks() {
+            const px = Math.floor(camera.position.x / CHUNK_SIZE);
+            const pz = Math.floor(camera.position.z / CHUNK_SIZE);
+            for(let x = px - RENDER_DIST; x <= px + RENDER_DIST; x++) {
+                for(let z = pz - RENDER_DIST; z <= pz + RENDER_DIST; z++) {
+                    createChunk(x, z);
+                }
+            }
+            // Cleanup far chunks (simple logic)
+            Object.keys(chunks).forEach(key => {
+                const [cx, cz] = key.split(',').map(Number);
+                if (Math.abs(cx - px) > RENDER_DIST + 1 || Math.abs(cz - pz) > RENDER_DIST + 1) {
+                    // Note: Actual memory cleanup requires removing blocks from 'blocks' array too
+                    // For this demo, we keep them in 'blocks' but remove from scene
+                    scene.remove(chunks[key]);
+                    delete chunks[key];
+                }
+            });
+        }
+
+        // --- COMBAT & INTERACTION ---
+        function damageVillain(amt) {
+            if (!villainActive) return;
+            enemyHealth -= amt;
+            document.getElementById('enemy-hud').style.display = 'block';
+            document.getElementById('health-bar').style.width = enemyHealth + '%';
+            
+            // Visual feedback
+            villain.scale.set(1.2, 1.2, 1.2);
+            setTimeout(() => villain.scale.set(1,1,1), 100);
+
+            if (enemyHealth <= 0) {
+                villainActive = false;
+                document.getElementById('msg').innerText = "VILLAIN VANQUISHED! RELOCATING...";
+                villain.position.set(camera.position.x + 100, 20, camera.position.z + 100);
+                setTimeout(() => {
+                    enemyHealth = 100;
+                    villainActive = true;
+                    document.getElementById('msg').innerText = "THE STALKER HAS RETURNED";
+                    document.getElementById('enemy-hud').style.display = 'none';
+                }, 10000);
+            }
+        }
+
+        window.addEventListener('mousedown', (e) => {
+            if (document.pointerLockElement !== document.body) {
+                document.body.requestPointerLock();
+                return;
+            }
+
+            const ray = new THREE.Raycaster();
+            ray.setFromCamera(new THREE.Vector2(0,0), camera);
+            
+            // Check Villain Hit
+            const vIntersects = ray.intersectObject(villain, true);
+            if (vIntersects.length > 0 && vIntersects[0].distance < 4.5) {
+                damageVillain(25);
+                return;
+            }
+
+            // Check Block Hit
+            const intersects = ray.intersectObjects(blocks);
+            if (intersects.length > 0 && intersects[0].distance < 6) {
+                const hit = intersects[0];
+                if (e.button === 0) { // Break
+                    hit.object.parent.remove(hit.object);
+                    blocks.splice(blocks.indexOf(hit.object), 1);
+                } else if (e.button === 2) { // Place
+                    const pos = hit.object.position.clone().add(hit.face.normal);
+                    const mat = new THREE.MeshLambertMaterial({color: BLOCK_TYPES[selectedType].color});
+                    const nm = new THREE.Mesh(boxGeo, mat);
+                    nm.position.copy(pos);
+                    hit.object.parent.add(nm);
+                    blocks.push(nm);
+                }
+            }
+        });
+
+        // --- PHYSICS & COLLISION ---
+        function isColliding(pos) {
+            const pBox = new THREE.Box3().setFromCenterAndSize(
+                new THREE.Vector3(pos.x, pos.y - 0.8, pos.z), 
+                new THREE.Vector3(0.6, 1.8, 0.6)
+            );
+            // Search local blocks only for performance (optimized for infinite world)
+            for(let i=0; i<blocks.length; i++) {
+                if (Math.abs(blocks[i].position.x - pos.x) < 2 && Math.abs(blocks[i].position.z - pos.z) < 2) {
+                    if (pBox.intersectsBox(new THREE.Box3().setFromObject(blocks[i]))) return true;
+                }
+            }
+            return false;
+        }
+
+        // --- GAME LOOP ---
+        const clock = new THREE.Clock();
+        function animate() {
+            requestAnimationFrame(animate);
+            const dt = Math.min(clock.getDelta(), 0.1);
+
+            if (document.pointerLockElement === document.body) {
+                // Gravity & Movement
+                velocity.y -= 25 * dt;
+                const moveInput = new THREE.Vector3(
+                    (keys['KeyD']?1:0) - (keys['KeyA']?1:0),
+                    0,
+                    (keys['KeyW']?1:0) - (keys['KeyS']?1:0)
+                ).normalize();
+
+                const forward = new THREE.Vector3();
+                camera.getWorldDirection(forward);
+                forward.y = 0; forward.normalize();
+                const right = new THREE.Vector3().crossVectors(camera.up, forward).normalize();
+
+                const deltaMove = new THREE.Vector3()
+                    .addScaledVector(forward, moveInput.z * 8 * dt)
+                    .addScaledVector(right, -moveInput.x * 8 * dt);
+                
+                // Horizontal Collision
+                const nextPosH = camera.position.clone().add(deltaMove);
+                if (!isColliding(nextPosH)) {
+                    camera.position.copy(nextPosH);
+                }
+
+                // Vertical Collision
+                camera.position.y += velocity.y * dt;
+                if (isColliding(camera.position)) {
+                    if (velocity.y < 0) canJump = true;
+                    camera.position.y -= velocity.y * dt;
+                    velocity.y = 0;
+                }
+                if (keys['Space'] && canJump) { 
+                    velocity.y = 10; 
+                    canJump = false; 
+                }
+
+                updateChunks();
+
+                // Villain Logic
+                if (villainActive) {
+                    const dist = villain.position.distanceTo(camera.position);
+                    if (dist < 40) {
+                        const vDir = new THREE.Vector3().subVectors(camera.position, villain.position);
+                        vDir.y = 0; vDir.normalize();
+                        villain.position.addScaledVector(vDir, 4.5 * dt);
+                        villain.lookAt(camera.position.x, villain.position.y, camera.position.z);
+                        
+                        // Vertical "Grounding" for villain
+                        const groundH = getNoiseHeight(villain.position.x, villain.position.z);
+                        villain.position.y = THREE.MathUtils.lerp(villain.position.y, groundH + 1.5, 0.1);
+
+                        if (dist < 1.4) {
+                            velocity.y = 8; // Player knockback
+                            document.getElementById('msg').innerText = "RUN! THE STALKER HIT YOU!";
+                            setTimeout(() => { if(villainActive) document.getElementById('msg').innerText = ""; }, 1000);
+                        }
+                    }
+                }
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // --- INPUT LISTENERS ---
+        window.addEventListener('keydown', e => {
+            keys[e.code] = true;
+            if(e.key >= 1 && e.key <= 6) {
+                selectedType = parseInt(e.key);
+                document.querySelectorAll('.slot').forEach(s => s.classList.remove('active'));
+                document.querySelector(`[data-type="${e.key}"]`).classList.add('active');
+            }
+        });
+        window.addEventListener('keyup', e => keys[e.code] = false);
+        window.addEventListener('mousemove', e => {
+            if (document.pointerLockElement === document.body) {
+                camera.rotation.y -= e.movementX * 0.002;
+                camera.rotation.x = Math.max(-1.5, Math.min(1.5, camera.rotation.x - e.movementY * 0.002));
+            }
+        });
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Initialize
+        camera.rotation.order = 'YXZ';
+        camera.position.set(0, 15, 0);
+        updateChunks();
+        animate();
+        window.addEventListener('contextmenu', e => e.preventDefault());
+    </script>
+</body>
+</html>
